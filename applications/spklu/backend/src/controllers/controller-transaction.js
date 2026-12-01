@@ -383,31 +383,82 @@ module.exports = {
   async startcharging(req, res) {
     const id_user = tokenUserId(req);
     if (id_user === null) return res.send({ success: false, message: 'invalid0', data: null });
-    let token_fcm = req.body.token_fcm;
-    let chargebox_id = req.body.chargebox_id;
-    let transnumber = req.body.transaction_number;
-    let connector_id = req.body.connector_id;
-    let jumlah = req.body.jumlah;
-    let vidtag = req.body.id_tag;
-    let jenischarging = req.body.jenischarging == "kwh" ? req.body.jenischarging : "duration";
-    let responsestart = "";
+
+    const token_fcm = req.body.token_fcm;
+    const chargebox_id = String(req.body.chargebox_id ?? '').trim();
+    const connector_id = Number(req.body.connector_id);
+    const jumlah = Number(req.body.jumlah);
+    let jenischarging = req.body.jenischarging == "kwh" ? "kwh" : "duration";
+
+    if (!chargebox_id) return res.send({ success: false, message: 'chargebox_id wajib diisi', data: null });
+    if (!Number.isInteger(connector_id) || connector_id < 1) return res.send({ success: false, message: 'connector_id tidak valid', data: null });
+
+    // ROOT-CAUSE FIX (2026-11-10): klien TIDAK selalu mengirim transaction_number.
+    // Sebelumnya transaction_number kosong -> parseInt(undefined) = NaN ->
+    // idTag "NaN" dikirim ke mesin, state.gtrans_id2 = NaN (falsy) -> MeterValues
+    // di-skip ("No active transaction ... skipping") dan charging.no_trans NULL.
+    // Sekarang: transaction_number divalidasi; bila kosong di-resolve dari DB
+    // (order 'ready'/'paid' terbaru milik user untuk chargebox+connector ini),
+    // dan angka tagihan diambil dari DB (bukan klien).
+    let transnumber = String(req.body.transaction_number ?? '').trim();
     let durasicharging = 0;
     let jumlahkwh = 0;
 
-    if (jenischarging == "duration") durasicharging = jumlah * 1000;
-    else jumlahkwh = jumlah * 1000;
+    if (transnumber && !/^\d{16}$/.test(transnumber)) {
+      return res.send({ success: false, message: 'Nomor transaksi tidak valid', data: null });
+    }
 
-    let ordervalue = jenischarging == "duration" ? durasicharging : jumlahkwh;
+    if (!transnumber) {
+      const ord = await query(
+        `SELECT no_trans::text AS no_trans, tipe_charging, jml_kwh_order, jml_durasi_order
+           FROM t_transaction
+          WHERE id_user = $1 AND chargebox_id = $2 AND connector_id = $3
+            AND status_transaksi IN ('paid', 'ready') AND status_bayar = 'paid'
+          ORDER BY tgl_trans DESC
+          LIMIT 1`,
+        [id_user, chargebox_id, connector_id]
+      );
+      if (ord.length === 0) {
+        return res.send({
+          success: false,
+          message: 'Tidak ada order siap charging untuk konektor ini. Selesaikan pembayaran dahulu.',
+          data: null,
+        });
+      }
+      transnumber = ord[0].no_trans;
+      jenischarging = ord[0].tipe_charging === 'kwh' ? 'kwh' : 'duration';
+      // Angka dari DB sudah satuan kanonik (Wh untuk kwh; ms untuk duration).
+      if (jenischarging === 'kwh') jumlahkwh = Number(ord[0].jml_kwh_order) || 0;
+      else durasicharging = Number(ord[0].jml_durasi_order) || 0;
+      console.log(`[startcharging] transaction_number kosong -> resolve DB: no_trans=${transnumber} jenis=${jenischarging}`);
+    } else {
+      // Jalur lama: angka dari klien (kWh -> Wh, durasi -> ms).
+      if (!Number.isFinite(jumlah) || jumlah <= 0) {
+        return res.send({ success: false, message: 'Jumlah charging tidak valid', data: null });
+      }
+      if (jenischarging == "duration") durasicharging = jumlah * 1000;
+      else jumlahkwh = jumlah * 1000;
+    }
+
+    const ordervalue = jenischarging == "duration" ? durasicharging : jumlahkwh;
     const cli = state.allClients.get(chargebox_id);
     const trans_id = parseInt(transnumber);
 
     try {
-      responsestart = await cli.call('RemoteStartTransaction', {
+      const responsestart = await cli.call('RemoteStartTransaction', {
         connectorId: connector_id,
         idTag: trans_id.toString(),
       });
       console.log('responsestart is:', responsestart);
-      let sqlpostgre = `INSERT INTO charging( no_trans,chargebox_id,connector_id,tanggal,jenis,order_value) values($1,$2,$3,$4,$5,$6);`;
+
+      if (!state.gtrans_id2[chargebox_id]) state.gtrans_id2[chargebox_id] = [];
+
+      // Upsert: transaksi yang di-start ULANG dengan no_trans sama (mis.
+      // pengguna stop lalu mulai lagi dari sisa kuota) tidak boleh menabrak
+      // unique constraint charging_no_trans_key. Baris lama di-reset ke
+      // sesi baru (tanggal baru, penggunaan 0).
+      let sqlpostgre = `INSERT INTO charging( no_trans,chargebox_id,connector_id,tanggal,jenis,order_value) values($1,$2,$3,$4,$5,$6)
+        ON CONFLICT (no_trans) DO UPDATE SET tanggal=$4, jenis=$5, order_value=$6, penggunaan=0, masuk_kwh=0, power=0;`;
       await poolpostgre.query(sqlpostgre, [transnumber, chargebox_id, connector_id, new Date(), jenischarging, ordervalue]).catch(e => console.error(e));
 
       state.gtrans_id[transnumber] = trans_id;
@@ -425,6 +476,7 @@ module.exports = {
       }
     }
     catch (err) {
+      console.error('[startcharging]', err);
       res.send({
         success: false,
         message: "Error,pastikan gun charger terpasang!",
@@ -630,7 +682,7 @@ module.exports = {
         });
       }
 
-      if (!['order', 'ready'].includes(t.status_transaksi)) {
+      if (!['order', 'ready', 'paid'].includes(t.status_transaksi)) {
         await client.query('ROLLBACK');
         return res.send({
           success: false,
@@ -683,7 +735,7 @@ module.exports = {
       const reservasiLain = await client.query(
         `SELECT 1 FROM t_reservasi
           WHERE chargebox_id = $1 AND connector_id = $2
-            AND status IN ('unpaid', 'ready')
+            AND status IN ('unpaid', 'ready', 'paid')
             AND now() < date_expired
           LIMIT 1`,
         [t.chargebox_id, t.connector_id]
@@ -791,6 +843,22 @@ module.exports = {
       console.log(`jml_refund ${jml_refund}`);
 
       if (jml_harga == 0) return;
+
+      // GUARD (keputusan 2026-11-17): refund hanya boleh mengkredit bila uang
+      // memang pernah didebit. Sejak debit dipindah ke akhir sesi, order yang
+      // belum pernah di-start TIDAK punya baris debit — me-refund-nya berarti
+      // menambah saldo tanpa dasar. Kasus ini ditutup di sini, bukan di setiap
+      // pemanggil, supaya semua jalur (OCPP, non-OCPP, job) ikut aman.
+      const debitRows = await query(
+        `SELECT 1 FROM t_histori_saldo
+          WHERE no_trans = $1::bigint AND jenis IN ('transaksi','debit_beli')
+          LIMIT 1`,
+        [notrans]
+      );
+      if (debitRows.length === 0) {
+        console.log(`[refund] no_trans=${notrans} dilewati: belum pernah didebit`);
+        return;
+      }
 
       // Refund TIDAK lewat DOKU (keputusan 2026-11-03). Dana dikembalikan ke
       // saldo lokal t_saldo_user; trigger t_histori_saldo yang menambah saldo.
