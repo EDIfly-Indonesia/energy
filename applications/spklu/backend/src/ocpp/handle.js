@@ -88,6 +88,15 @@ module.exports = {
       let sqlstatus = `update t_transaction set status_transaksi='finish',durasi_terpakai=$1,jml_kwh_terpakai=$2 where no_trans=$3;`;
       await pool.query(sqlstatus, [lama_durasi, terpakaiWh, transnumber]).catch(e => console.error(e));
 
+      // Hapus baris sesi aktif dari tabel `charging`. Tanpa ini, getcharging
+      // terus mengembalikan baris basi meski status transaksi sudah 'finish',
+      // sehingga aplikasi memulihkan "Sesi Charging" fiktif dengan durasi
+      // = now() - tanggal dari sesi yang sudah lama selesai.
+      await poolpostgre.query(
+        `DELETE FROM charging WHERE no_trans = $1`,
+        [transnumber]
+      ).catch(e => console.error(e));
+
       let sqldetail = `update t_transaction_detail set stop_timestamp=$1, stop_value=$2,stop_reason=$3 where no_trans=$4;`;
       const resDetail = await pool.query(sqldetail, [new Date(), params.meterStop, params.reason, transnumber]);
 

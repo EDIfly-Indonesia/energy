@@ -8,6 +8,13 @@ module.exports = {
     let lat = req.body.latitude == null ? "-6.153230954435896" : req.body.latitude;
     let lng = req.body.longitude == null ? "106.7960732672668" : req.body.longitude;
 
+    // limit opsional: default 5 untuk beranda. Halaman "Semua Berita" mengirim
+    // nilai besar (mis. 100) agar semua artikel termuat. Dipaksa integer dan
+    // dibatasi 1..100 untuk mencegah SQL injection / nilai tak wajar.
+    let rawLimit = Number.parseInt(req.body.limit, 10);
+    if (!Number.isFinite(rawLimit) || rawLimit < 1) rawLimit = 5;
+    if (rawLimit > 100) rawLimit = 100;
+
     let sql = `
       SELECT id_berita, judul, to_char(tgl_terbit, 'DD-Mon-YYYY') AS tgl_terbit, berita, foto, radius, jenis_berita, url
       FROM t_berita
@@ -21,11 +28,11 @@ module.exports = {
              * cos(radians(pusat_longitude::double precision) - radians($2::double precision))
              + sin(radians($3::double precision)) * sin(radians(pusat_latitude::double precision)))))) < (radius * 0.621371)))
       ) AND tgl_terbit <= CURRENT_DATE
-      ORDER BY id_berita DESC LIMIT 5;
+      ORDER BY id_berita DESC LIMIT $4;
     `;
 
     try {
-      const results = await query(sql, [lat, lng, lat]);
+      const results = await query(sql, [lat, lng, lat, rawLimit]);
       if (results.length >= 1) {
         res.send({ success: true, message: 'Berita ditemukan', data: results });
       } else {
@@ -160,11 +167,17 @@ module.exports = {
       return res.send({ success: false, message: 'chargebox_id wajib diisi', data: null });
     }
 
-    const sql = `SELECT DISTINCT ON (connector_id)
-                        (id)::int AS id, chargebox_id, connector_id, status, waktu
-                 FROM konektor
-                 WHERE chargebox_id = $1
-                 ORDER BY connector_id, id DESC`;
+    const sql = `SELECT DISTINCT ON (k.connector_id)
+                        (k.id)::int AS id, k.chargebox_id, k.connector_id, 
+                        CASE 
+                          WHEN cb.last_ping < now() - interval '10 minutes' THEN 'Offline'
+                          ELSE k.status 
+                        END AS status, 
+                        k.waktu
+                 FROM konektor k
+                 JOIN t_chargebox cb ON k.chargebox_id = cb.chargebox_id
+                 WHERE k.chargebox_id = $1
+                 ORDER BY k.connector_id, k.id DESC`;
 
     try {
       const results = await query(sql, [chargebox_id]);
@@ -190,12 +203,17 @@ module.exports = {
     }
 
     // Pastikan transaksi ini milik user token (SEC: cegah membaca transaksi orang lain).
+    // `durasi` (detik) diturunkan saat baca: now() - c.tanggal (tanggal = waktu mulai
+    // charging yang ditulis startcharging). `power` (W) dari measurand
+    // Power.Active.Import. Keduanya ADITIF — field lama tidak berubah.
     const sql = `SELECT (c.id)::int AS id, c.created_at, c.no_trans, c.chargebox_id, c.connector_id,
                         c.tanggal, c.jenis, c.order_value, c.penggunaan, c.masuk_kwh,
-                        c.ampere, c.volt, c.baterai, c.suhu
+                        c.ampere, c.volt, c.baterai, c.suhu, c.power,
+                        EXTRACT(EPOCH FROM (now() - c.tanggal))::int AS durasi
                  FROM charging c
-                 JOIN t_transaction t ON t.no_trans = c.no_trans
+                 JOIN t_transaction t ON t.no_trans::text = c.no_trans
                  WHERE c.no_trans = $1 AND t.id_user = $2
+                   AND t.status_transaksi NOT IN ('finish','cancel','expired')
                  ORDER BY c.id ASC`;
 
     try {
@@ -217,7 +235,7 @@ module.exports = {
     let status_transaksi = req.body.status_transaksi || "all";
     let dilimit = Number(req.body.limit) || 50;
     if (dilimit < 1) dilimit = 50;
-    let sqlstatus = status_transaksi == "all" ? "" : status_transaksi == "aktif" ? ` and status_transaksi in('order','ready','charging')` : ` and status_transaksi in('cancel','finish','expired')`;
+    let sqlstatus = status_transaksi == "all" ? "" : status_transaksi == "aktif" ? ` and status_transaksi in('order','ready','paid','charging')` : ` and status_transaksi in('cancel','finish','expired')`;
 
     let sql = `SELECT t.no_trans,t.tgl_trans,(CASE WHEN tipe_charging='kwh' THEN jml_kwh_order ELSE jml_durasi_order END) AS jml,
       t.chargebox_id,t.connector_id,jml_durasi_order,jml_kwh_order,
@@ -245,14 +263,19 @@ module.exports = {
     if (id_user === null) return res.send({ success: false, message: 'invalid0', data: null });
     let no_trans = req.body.no_trans;
 
-    let sql = `SELECT t.no_trans,t.tgl_trans,(CASE WHEN tipe_charging='kwh' THEN jml_kwh_order ELSE jml_durasi_order END) AS jml,
-      t.chargebox_id,t.connector_id,jml_kwh_terpakai,biaya_lain,
-      grand_total,nama_chargebox,tipe_charging,t.status_transaksi,t.id_carabayar,
-      a.start_timestamp,a.stop_timestamp,t.harga_satuan,t.ppn,t.pbjt,t.pju,ttl_refund
-      FROM t_transaction t JOIN t_chargebox c ON t.chargebox_id=c.chargebox_id
-      JOIN t_transaction_detail a ON t.no_trans=a.no_trans
-      WHERE t.no_trans=$1 AND t.id_user=$2
-      GROUP BY t.no_trans, t.tgl_trans, t.chargebox_id, t.connector_id, jml_kwh_order, jml_durasi_order, jml_kwh_terpakai, biaya_lain, grand_total, nama_chargebox, tipe_charging, t.status_transaksi, t.id_carabayar, a.start_timestamp, a.stop_timestamp, t.harga_satuan, t.ppn, t.pbjt, t.pju, ttl_refund`;
+    // Gunakan LEFT JOIN dan COALESCE agar data tetap muncul meski detail belum lengkap
+    let sql = `SELECT t.no_trans, t.tgl_trans, 
+        (CASE WHEN t.tipe_charging='kwh' THEN t.jml_kwh_order ELSE t.jml_durasi_order END) AS jml,
+        t.chargebox_id, t.connector_id, COALESCE(t.jml_kwh_terpakai, 0) as jml_kwh_terpakai, 
+        COALESCE(t.biaya_lain, 0) as biaya_lain, t.grand_total, c.nama_chargebox, 
+        t.tipe_charging, t.status_transaksi, t.id_carabayar, a.start_timestamp, a.stop_timestamp, 
+        COALESCE(t.harga_satuan, 0) as harga_satuan, COALESCE(t.ppn, 0) as ppn, 
+        COALESCE(t.pbjt, 0) as pbjt, COALESCE(t.pju, 0) as pju, COALESCE(t.ttl_refund, 0) as ttl_refund
+      FROM t_transaction t 
+      JOIN t_chargebox c ON t.chargebox_id = c.chargebox_id
+      LEFT JOIN t_transaction_detail a ON t.no_trans::text = a.no_trans
+      WHERE t.no_trans = $1 AND t.id_user = $2
+      LIMIT 1`;
 
     try {
       const results = await query(sql, [no_trans, id_user]);
