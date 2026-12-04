@@ -9,7 +9,12 @@ function getObjectKey(obj, value) {
 module.exports = {
 
   handling_startTransaction: function(transnumber, params) {
-    let sqlstatus = `update t_transaction set status_transaksi='charging' where no_trans=$1;`;
+    // Jangan hidupkan kembali pesanan yang sudah selesai/dibatalkan.
+    // StartTransaction bisa datang untuk pesanan yang sudah 'expired'/'cancel'/
+    // 'finish' (mis. kendaraan masih terhubung atau status konektor telat),
+    // dan tanpa penjaga ini statusnya dipaksa kembali ke 'charging' sehingga
+    // pesanan yang sudah "kedaluwarsa" muncul lagi di Transaksi Aktif.
+    let sqlstatus = `update t_transaction set status_transaksi='charging' where no_trans=$1 AND status_transaksi NOT IN ('expired','cancel','finish');`;
     pool.query(sqlstatus, [transnumber]).catch(e => console.error(e));
 
     let sqldetail = `update t_transaction_detail set id_tag=$1,start_timestamp=$2,start_value=$3 where no_trans=$4`;
@@ -57,12 +62,24 @@ module.exports = {
     let lama_durasi = state.glama_durasi[transnumber];
 
     try {
-      let sqlstatus = `update t_transaction set status_transaksi='finish',durasi_terpakai=$1 where no_trans=$2;`;
-      await pool.query(sqlstatus, [lama_durasi, transnumber]).catch(e => console.error(e));
+      // Energi terpakai WAJIB ditulis di sini. Sebelumnya kolom ini tidak
+      // pernah di-update, sehingga trans.refund() selalu menghitung
+      // sisa = (jml_order - 0) / jml_order = 100% dan mengembalikan seluruh
+      // tagihan walau kendaraan sudah menerima energi. Sumber angkanya sama
+      // dengan yang dipakai layar progres: meterStop - meterStart (Wh).
+      const awalKwh = Number(state.gawal_kwh[transnumber] ?? 0);
+      const akhirKwh = Number(params.meterStop ?? 0);
+      const terpakaiWh = Math.max(0, Math.round(akhirKwh - awalKwh));
+
+      let sqlstatus = `update t_transaction set status_transaksi='finish',durasi_terpakai=$1,jml_kwh_terpakai=$2 where no_trans=$3;`;
+      await pool.query(sqlstatus, [lama_durasi, terpakaiWh, transnumber]).catch(e => console.error(e));
 
       let sqldetail = `update t_transaction_detail set stop_timestamp=$1, stop_value=$2,stop_reason=$3 where no_trans=$4;`;
       const resDetail = await pool.query(sqldetail, [new Date(), params.meterStop, params.reason, transnumber]);
 
+      // Detail bisa tidak ada bila sesi ini dimulai sebelum trigger
+      // t_transaction_detail diperbaiki. Tanpa baris detail, refund() tetap
+      // bisa jalan karena membaca t_transaction; yang hilang hanya timestamp.
       if (resDetail.rowCount === 0) {
         let sqlmanual = "";
         if (params.idTag != "") {
@@ -74,22 +91,92 @@ module.exports = {
           await pool.query(sqlmanual, [new Date(), params.meterStop, params.reason, chargeboxId]).catch(e => console.error(e));
         }
       }
-      else {
-        if (state.gjenis_charging[transnumber] == "kwh") {
-          if (state.gjumlah_kwh[transnumber] > (params.meterStop - state.gawal_kwh[transnumber])) {
-            trans.refund(transnumber);
-          }
-          else {
-            console.log("tidak refund");
-          }
-        }
-        else {
-          if (state.gjumlah_durasi[transnumber] > state.glama_durasi[transnumber]) {
-            console.log("refund durasi");
-            trans.refund(transnumber);
-          }
-          else {
-            console.log("tidak refund");
+      {
+        // ------------------------------------------------------------------
+        // Debit saldo sesuai PEMAKAIAN (keputusan 2026-11-17).
+        //
+        // Sebelumnya: grand_total didebit penuh saat pembayaran, lalu sisa
+        // dikembalikan lewat refund(). Sekarang saldo TIDAK didebit saat
+        // bayar, jadi yang dilakukan di sini adalah mendebit biaya sebenarnya.
+        //
+        // Biaya = (terpakai / order) * grand_total, dibulatkan.
+        // Idempoten per (no_trans, 'debit_beli') -> StopTransaction ganda aman.
+        // ------------------------------------------------------------------
+        const row = await query(
+          `SELECT id_user, tipe_charging, grand_total,
+                  jml_kwh_order, jml_kwh_terpakai,
+                  jml_durasi_order, durasi_terpakai, ttl_refund
+             FROM t_transaction WHERE no_trans = $1`,
+          [transnumber]
+        );
+        const t = row[0];
+
+        if (t) {
+          const grandTotal = Number(t.grand_total || 0);
+          const orderVal = t.tipe_charging === 'kwh'
+            ? Number(t.jml_kwh_order || 0)
+            : Number(t.jml_durasi_order || 0);
+          const pakaiVal = t.tipe_charging === 'kwh'
+            ? Number(t.jml_kwh_terpakai || 0)
+            : Number(t.durasi_terpakai || 0);
+
+          // Rasio pemakaian, dibatasi 0..1 agar pembulatan meter tidak
+          // menagih melebihi tagihan awal.
+          const rasio = orderVal > 0
+            ? Math.min(1, Math.max(0, pakaiVal / orderVal))
+            : 1;
+          const biaya = Math.round(grandTotal * rasio);
+
+          // Transaksi lama: sudah didebit di muka saat pembayaran (ada baris
+          // 'transaksi'/'debit_beli' dengan nominal penuh). Untuk itu dipakai
+          // refund selisih, bukan debit baru — kalau tidak, saldo terpotong
+          // dua kali.
+          const sudahDidebit = await query(
+            `SELECT jumlah FROM t_histori_saldo
+              WHERE no_trans = $1::bigint AND jenis IN ('transaksi','debit_beli')
+              ORDER BY id ASC LIMIT 1`,
+            [transnumber]
+          );
+
+          // Cek metode pembayaran untuk menentukan alur penyelesaian
+          const idCarabayar = Number(t.id_carabayar || 2);
+          const saldoService = require('../services/saldo.service');
+
+          if (idCarabayar === 1) {
+            // Alur QRIS: Uang sudah masuk ke merchant. Jika ada sisa, refund ke saldo aplikasi.
+            const selisih = grandTotal - biaya;
+            if (selisih > 0) {
+              try {
+                const hasilRefund = await saldoService.kredit({
+                  idUser: t.id_user,
+                  noTrans: transnumber,
+                  jenis: saldoService.JENIS.KREDIT_REFUND_QRIS,
+                  jumlah: selisih,
+                  keterangan: `Refund sisa QRIS no_trans=${transnumber}`
+                });
+                console.log(`[stop] QRIS refund no_trans=${transnumber} Rp${selisih} ->`, JSON.stringify(hasilRefund));
+              } catch (e) {
+                console.error(`[stop] QRIS refund error no_trans=${transnumber}:`, e.message);
+              }
+            } else {
+              console.log(`[stop] QRIS no_trans=${transnumber} pemakaian penuh, tidak ada refund`);
+            }
+          } else {
+            // Alur Saldo (id_carabayar === 2): Gunakan releaseHold untuk mendebit biaya dan melepas hold.
+            if (biaya > 0) {
+              try {
+                const hasil = await saldoService.releaseHold({
+                  idUser: t.id_user,
+                  noTrans: transnumber,
+                  dipakai: biaya,
+                });
+                console.log(`[stop] releaseHold no_trans=${transnumber} Rp${biaya} ->`, JSON.stringify(hasil));
+              } catch (e) {
+                console.error(`[stop] releaseHold error no_trans=${transnumber}:`, e.message);
+              }
+            } else {
+              console.log(`[stop] Saldo no_trans=${transnumber} tanpa pemakaian, tidak ada debit`);
+            }
           }
         }
 
@@ -202,6 +289,7 @@ module.exports = {
     var ampere = 0;
     var volt = 0;
     var baterai = 0;
+    var power = 0;
 
     if (state.gjenis_charging[trans_id] == "kwh") {
       jumlahkwh = state.gjumlah_kwh[trans_id];
@@ -228,9 +316,12 @@ module.exports = {
           case "SoC":
             baterai = value.value;
             break;
+          case "Power.Active.Import":
+            power = value.value;
+            break;
         }
       });
-      simpanpostgrekwh(state.gtrans_id[trans_id].toString(), penggunaan, ampere, volt, baterai, suhu);
+      simpanpostgrekwh(state.gtrans_id[trans_id].toString(), penggunaan, ampere, volt, baterai, suhu, power);
 
       if (penggunaan >= jumlahkwh) {
         const responsestop = client.call('RemoteStopTransaction', {
@@ -259,9 +350,12 @@ module.exports = {
           case "SoC":
             baterai = value.value;
             break;
+          case "Power.Active.Import":
+            power = value.value;
+            break;
         }
       });
-      simpanpostgreduration(state.gtrans_id[trans_id].toString(), penggunaan, ampere, volt, baterai, suhu);
+      simpanpostgreduration(state.gtrans_id[trans_id].toString(), penggunaan, ampere, volt, baterai, suhu, power);
     }
   },
 
@@ -279,12 +373,12 @@ function simpanpostgre(transnumber, penggunan, jenischarging) {
   }
 }
 
-function simpanpostgrekwh(transnumber, penggunaan, ampere, volt, baterai, suhu) {
-  let sql = `update charging set penggunaan=$1,masuk_kwh=$1,ampere=$2,volt=$3,baterai=$4,suhu=$5 where no_trans=$6;`;
-  poolpostgre.query(sql, [penggunaan, ampere, volt, baterai, suhu, transnumber]).catch(e => console.error(e));
+function simpanpostgrekwh(transnumber, penggunaan, ampere, volt, baterai, suhu, power) {
+  let sql = `update charging set penggunaan=$1,masuk_kwh=$1,ampere=$2,volt=$3,baterai=$4,suhu=$5,power=$6 where no_trans=$7;`;
+  poolpostgre.query(sql, [penggunaan, ampere, volt, baterai, suhu, power, transnumber]).catch(e => console.error(e));
 }
 
-function simpanpostgreduration(transnumber, penggunaan, ampere, volt, baterai, suhu) {
-  let sql = `update charging set masuk_kwh=$1,ampere=$2,volt=$3,baterai=$4,suhu=$5 where no_trans=$6;`;
-  poolpostgre.query(sql, [penggunaan, ampere, volt, baterai, suhu, transnumber]).catch(e => console.error(e));
+function simpanpostgreduration(transnumber, penggunaan, ampere, volt, baterai, suhu, power) {
+  let sql = `update charging set masuk_kwh=$1,ampere=$2,volt=$3,baterai=$4,suhu=$5,power=$6 where no_trans=$7;`;
+  poolpostgre.query(sql, [penggunaan, ampere, volt, baterai, suhu, power, transnumber]).catch(e => console.error(e));
 }
