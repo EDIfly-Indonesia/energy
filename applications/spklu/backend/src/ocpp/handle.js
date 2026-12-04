@@ -8,17 +8,31 @@ function getObjectKey(obj, value) {
 }
 module.exports = {
 
-  handling_startTransaction: function(transnumber, params) {
+  handling_startTransaction: async function(transnumber, params) {
     // Jangan hidupkan kembali pesanan yang sudah selesai/dibatalkan.
     // StartTransaction bisa datang untuk pesanan yang sudah 'expired'/'cancel'/
     // 'finish' (mis. kendaraan masih terhubung atau status konektor telat),
     // dan tanpa penjaga ini statusnya dipaksa kembali ke 'charging' sehingga
     // pesanan yang sudah "kedaluwarsa" muncul lagi di Transaksi Aktif.
-    let sqlstatus = `update t_transaction set status_transaksi='charging' where no_trans=$1 AND status_transaksi NOT IN ('expired','cancel','finish');`;
-    pool.query(sqlstatus, [transnumber]).catch(e => console.error(e));
+    try {
+      const resStatus = await pool.query(
+        `update t_transaction set status_transaksi='charging'
+           where no_trans=$1 AND status_transaksi NOT IN ('expired','cancel','finish');`,
+        [transnumber]
+      );
 
-    let sqldetail = `update t_transaction_detail set id_tag=$1,start_timestamp=$2,start_value=$3 where no_trans=$4`;
-    pool.query(sqldetail, [params.idTag, new Date(), params.meterStart, transnumber]).catch(e => console.error(e));
+      // Detail sesi (id_tag/start_timestamp/start_value) hanya ditulis bila
+      // status benar-benar berhasil diubah jadi 'charging'. Bila transaksi
+      // sudah terminal (rowCount 0), start_timestamp tidak ikut tertimpa.
+      if (resStatus.rowCount === 0) return;
+
+      await pool.query(
+        `update t_transaction_detail set id_tag=$1,start_timestamp=$2,start_value=$3 where no_trans=$4`,
+        [params.idTag, new Date(), params.meterStart, transnumber]
+      );
+    } catch (e) {
+      console.error('[handling_startTransaction]', e);
+    }
   },
 
   handling_manualTransaction: async function(params, chargeboxId) {
