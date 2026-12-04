@@ -466,6 +466,32 @@ module.exports = {
       else jumlahkwh = jumlah * 1000;
     }
 
+    // GUARD (2026-12-04): cegah transaksi yang sudah selesai/dibatalkan di-start
+    // ulang. Sebelumnya transnumber dari klien dipakai apa adanya, sehingga
+    // transaksi berstatus 'finish'/'expired'/'cancel'/'charging' tetap bisa
+    // memicu RemoteStartTransaction dan muncul lagi sebagai sesi aktif di
+    // daftar Transaksi Aktif.
+    {
+      const trx = await query(
+        `SELECT status_transaksi, status_bayar
+           FROM t_transaction WHERE no_trans = $1::bigint`,
+        [transnumber]
+      );
+      if (trx.length === 0) {
+        return res.send({ success: false, message: 'Transaksi tidak ditemukan.', data: null });
+      }
+      if (trx[0].status_bayar !== 'paid') {
+        return res.send({ success: false, message: 'Transaksi belum dibayar.', data: null });
+      }
+      if (trx[0].status_transaksi !== 'paid' && trx[0].status_transaksi !== 'ready') {
+        return res.send({
+          success: false,
+          message: `Transaksi berstatus ${trx[0].status_transaksi} sudah selesai atau tidak dapat dimulai lagi.`,
+          data: null,
+        });
+      }
+    }
+
     const ordervalue = jenischarging == "duration" ? durasicharging : jumlahkwh;
     const cli = state.allClients.get(chargebox_id);
     const trans_id = parseInt(transnumber);
