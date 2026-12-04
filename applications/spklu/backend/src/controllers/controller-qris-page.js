@@ -33,21 +33,40 @@ async function qrisPage(req, res) {
   }
 
   try {
-    const rows = await query(
+    const topupRows = await query(
       `SELECT jumlah, status_bayar, status_topup, pembayaran
          FROM t_topup WHERE no_trans = $1 ORDER BY id_topup DESC LIMIT 1`,
       [no_trans]
     );
-    if (!rows.length) {
-      return res.status(404).send({ success: false, message: 'Topup tidak ditemukan', data: null });
+
+    let jumlah = 0;
+    let status = '';
+    let pembayaran = {};
+
+    if (topupRows.length) {
+      const row = topupRows[0];
+      pembayaran = row.pembayaran || {};
+      jumlah = Number(row.jumlah) || 0;
+      status = row.status_bayar || row.status_topup || '';
+    } else {
+      // Fallback: pembelian energi (t_transaction). QRIS disimpan di
+      // t_transaction.pembayaran (jsonb) dan no_trans bertipe bigint.
+      const trxRows = await query(
+        `SELECT grand_total AS jumlah, status_bayar, status_transaksi,
+                COALESCE(pembayaran, '{}'::jsonb) AS pembayaran
+           FROM t_transaction WHERE no_trans::text = $1 ORDER BY id DESC LIMIT 1`,
+        [no_trans]
+      );
+      if (!trxRows.length) {
+        return res.status(404).send({ success: false, message: 'Transaksi tidak ditemukan', data: null });
+      }
+      const tr = trxRows[0];
+      pembayaran = tr.pembayaran || {};
+      jumlah = Number(tr.jumlah) || 0;
+      status = tr.status_bayar || tr.status_transaksi || '';
     }
 
-    const row = rows[0];
-    const pembayaran = row.pembayaran || {};
     const qrString = pembayaran.qr_string || pembayaran.qr_code || '';
-
-    const jumlah = Number(row.jumlah) || 0;
-    const status = row.status_bayar || row.status_topup || '';
 
     if (!qrString) {
       return res.status(404).send({ success: false, message: 'QRIS belum tersedia untuk transaksi ini', data: null });

@@ -3,7 +3,16 @@ const { pool, poolpostgre, query } = db;
 const { RPCClient } = require('ocpp-rpc');
 const doku = require("../configs/doku");
 const bmsdoku = require("../configs/bmsdoku");
+const xendit = require("../services/xendit");
 const crypto = require("crypto");
+
+// URL halaman QRIS publik (sama dengan yang dipakai alur topup). no_trans
+// dipakai sebagai path param; halaman QR menampilkan QR string dari kolom
+// pembayaran (t_transaction/t_topup).
+function urlPublikQris() {
+  const base = (process.env.URL_CALLBACK_PROD || process.env.URL_CALLBACK_DEV || 'https://energy.edifly-si.com/').replace(/\/+$/, '');
+  return base + '/spklu/api/qris';
+}
 const state = require('../services/chargingState').state;
 const { tokenUserId } = require('../services/permission');
 const { kwhToWh } = require('../utils/units');
@@ -105,10 +114,12 @@ module.exports = {
     // Diambil atomik lewat UPSERT pada t_no_trans_counter. Nomor diambil
     // SEBELUM insert supaya tetap tersimpan walau pembayaran gagal.
     let no_trans = await noTransUtil.ambilNomorBerikutnya(pool);
-    // Pembelian energi HANYA lewat saldo (id_carabayar = 2). Nilai dari klien
-    // diabaikan agar tidak ada jalur yang masih membuat tagihan DOKU untuk
-    // pembelian energi (DOKU hanya untuk top up).
-    let id_carabayar = 2;
+    // Pembelian energi bisa lewat QRIS (1) atau Saldo (2).
+    // Nilai dari klien dihormati agar alur QRIS bisa berjalan.
+    let id_carabayar = parseInt(req.body.id_carabayar) || 2;
+    if (id_carabayar !== 1 && id_carabayar !== 2) {
+      id_carabayar = 2; // Fallback ke saldo jika nilai tidak valid
+    }
     let jenis_kendaraan = req.body.jenis_kendaraan ?? "car";
     console.log(`jenis_kendaraan ${jenis_kendaraan}`);
     let now = new Date();
@@ -253,8 +264,22 @@ module.exports = {
               hasil = null;
               break;
             case 1:
-              target = "/checkout/v2/payment";
-              hasil = await doku.createcheckout(no_trans_doku, grandTotal, target);
+              // QRIS via Xendit (DOKU QRIS masih terkendala aktivasi).
+              // referenceId = no_trans-id_user-trans, dipecah oleh
+              // /xendit/callback menjadi (no_trans, id_user, jenis_trans).
+              hasil = await xendit.createQris({
+                referenceId: no_trans_doku,
+                amount: grandTotal,
+              });
+              // Bungkus jadi URL halaman QR publik + token id QR Xendit,
+              // supaya kontrak respons mobile (data.payment.url) terpenuhi.
+              hasil = {
+                ...hasil,
+                payment: {
+                  url: `${urlPublikQris()}/${no_trans}`,
+                  token: hasil?.id || '',
+                },
+              };
               break;
             case 2:
               target = "/sac-merchant/v1/transfers";
@@ -341,7 +366,7 @@ module.exports = {
       // payload pembayaran yang diperbarui.
       if (hasil != null) {
         await pool.query(
-          `UPDATE t_transaction SET pembayaran=$1::jsonb WHERE id=$2`,
+          `UPDATE t_transaction SET pembayaran=$1::jsonb WHERE no_trans=$2::bigint`,
           [JSON.stringify(hasil), no_trans]
         ).catch(e => console.error('[simpanorder.pembayaran]', e.message));
       }
@@ -365,7 +390,8 @@ module.exports = {
         grandtotal: grandTotal,
         id_carabayar: id_carabayar,
         no_trans: no_trans,
-        data: hasil,
+        data: hasil, // Berisi data QRIS jika id_carabayar === 1
+        pembayaran: hasil, // Alias untuk konsistensi dengan mobile model
         // True bila gateway pembayaran gagal membuat tagihan. Klien memakai
         // ini untuk membedakan "order gagal" dari "tagihan gagal dibuat".
         pembayaran_gagal: Boolean(dokuGagal),
@@ -565,7 +591,7 @@ module.exports = {
       }
 
       const jumlah = Number(trx[0].grand_total);
-      const hasil = await saldoService.debitPembelian({
+      const hasil = await saldoService.holdPembelian({
         idUser: id_user,
         noTrans: no_trans,
         jumlah,
@@ -612,7 +638,8 @@ module.exports = {
         message: "Pembayaran sukses",
         no_trans: no_trans,
         created: tgl_trans,
-        saldo_akhir: hasil.saldo_akhir,
+        saldo_tersedia: hasil.saldo_tersedia ?? hasil.saldo_akhir,
+        saldo_on_hold: hasil.ditahan ?? 0,
         id_carabayar: 2
       });
     } catch (e) {
