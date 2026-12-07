@@ -40,7 +40,10 @@ const JENIS = Object.freeze({
   DEBIT_BELI: 'debit_beli',
   KREDIT_TOPUP: 'kredit_topup',
   KREDIT_REFUND: 'kredit_refund',
+  KREDIT_REFUND_QRIS: 'kredit_refund_qris',
   KOREKSI: 'koreksi',
+  HOLD_BELI: 'hold_beli',
+  RELEASE_HOLD: 'release_hold',
 });
 
 /** Saldo terkini. Mengembalikan 0 bila baris saldo belum ada. */
@@ -51,6 +54,18 @@ async function getSaldo(idUser, client = null) {
     [idUser]
   );
   return rows.length ? Number(rows[0].saldo) : 0;
+}
+
+/** Saldo dan saldo on-hold terkini. Mengembalikan { saldo, saldo_on_hold }. */
+async function getSaldoDetail(idUser, client = null) {
+  const q = client ? (s, p) => client.query(s, p).then((r) => r.rows) : query;
+  const rows = await q(
+    'SELECT saldo, COALESCE(saldo_on_hold, 0) as saldo_on_hold FROM t_saldo_user WHERE id_user = $1 ORDER BY id DESC LIMIT 1',
+    [idUser]
+  );
+  return rows.length 
+    ? { saldo: Number(rows[0].saldo), saldo_on_hold: Number(rows[0].saldo_on_hold) }
+    : { saldo: 0, saldo_on_hold: 0 };
 }
 
 /**
@@ -193,10 +208,19 @@ async function debitPembelian({ idUser, noTrans, jumlah }) {
       return { ok: false, alasan: 'SALDO_KURANG', saldo_awal: saldoAwal, tagihan };
     }
 
-    // id_carabayar=2 dipaksa agar trigger pendebitan pasti berjalan.
+    // Status 'paid' = sudah dibayar, BELUM didebit.
+    //
+    // Keputusan produk 2026-11-17: saldo baru dipotong saat sesi charging
+    // selesai, dengan nominal sesuai energi yang benar-benar tersalurkan
+    // (lihat debitSesiSelesai). Sebelumnya debit terjadi di sini sebesar
+    // grand_total penuh, sehingga pengguna yang berhenti di tengah sesi harus
+    // menunggu refund — dan refund itu tidak pernah jalan.
+    //
+    // Cek saldo di atas tetap dilakukan sebagai prasyarat UX: pengguna tidak
+    // boleh masuk sesi charging bila saldo tidak cukup untuk tagihan penuh.
     await client.query(
       `UPDATE t_transaction
-          SET status_transaksi = 'ready', status_bayar = 'paid',
+          SET status_transaksi = 'paid', status_bayar = 'paid',
               id_carabayar = 2, tgl_bayar = now(), update_at = now()
         WHERE no_trans = $1::bigint AND id_user = $2 AND status_transaksi = 'order'`,
       [noTrans, idUser]
@@ -215,7 +239,15 @@ async function debitPembelian({ idUser, noTrans, jumlah }) {
     const saldoAkhir = Number(after.rows[0].saldo);
 
     await client.query('COMMIT');
-    return { ok: true, saldo_awal: saldoAwal, saldo_akhir: saldoAkhir, duplikat: false };
+    // saldoAkhir == saldoAwal: belum ada uang yang bergerak.
+    return {
+      ok: true,
+      saldo_awal: saldoAwal,
+      saldo_akhir: saldoAkhir,
+      tagihan,
+      ditunda: true,
+      duplikat: false,
+    };
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
@@ -244,10 +276,342 @@ async function kredit({ idUser, noTrans, jenis, jumlah, keterangan }) {
   }
 }
 
+
+/**
+ * Debit saldo setelah sesi charging SELESAI.
+ *
+ * `jumlah` = biaya energi yang benar-benar terpakai, dihitung pemanggil dari
+ * (terpakai / order) * grand_total. Idempoten per (no_trans, 'debit_beli'):
+ * pemanggilan ganda (mis. StopTransaction dikirim dua kali oleh mesin) tidak
+ * mendebit dua kali.
+ *
+ * Bila saldo ternyata tidak cukup (pengguna memakai saldonya di tempat lain
+ * selama sesi berjalan), mutasi TETAP dicatat dan saldo boleh minus. Energi
+ * sudah tersalurkan, jadi menolak debit berarti memberi energi gratis; saldo
+ * minus tercatat di ledger dan terlihat oleh admin.
+ */
+async function debitSesiSelesai({ idUser, noTrans, jumlah, keterangan }) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await pastikanBarisSaldo(client, idUser);
+
+    const nilai = Math.round(Number(jumlah));
+    if (!Number.isFinite(nilai) || nilai <= 0) {
+      await client.query('ROLLBACK');
+      return { ok: true, jumlah: 0, dilewati: true };
+    }
+
+    if (await sudahTercatat(client, noTrans, JENIS.DEBIT_BELI)) {
+      const saldo = await getSaldo(idUser, client);
+      await client.query('COMMIT');
+      return { ok: true, saldo_awal: saldo, saldo_akhir: saldo, duplikat: true };
+    }
+
+    const { rows } = await client.query(
+      'SELECT id, saldo FROM t_saldo_user WHERE id_user = $1 ORDER BY id DESC LIMIT 1 FOR UPDATE',
+      [idUser]
+    );
+    const saldoAwal = Number(rows[0].saldo);
+    const saldoAkhir = saldoAwal - nilai;
+
+    await client.query(
+      `INSERT INTO t_histori_saldo
+         (id_user, tgl, jumlah, keterangan, jenis, no_trans, saldo_awal, saldo_akhir)
+       VALUES ($1, now(), $2, $3, $4, $5::bigint, $6, $7)`,
+      [
+        idUser,
+        -nilai,
+        keterangan || `Pembayaran sesi ${noTrans}`,
+        JENIS.DEBIT_BELI,
+        noTrans,
+        saldoAwal,
+        saldoAkhir,
+      ]
+    );
+
+    await client.query(
+      `UPDATE t_transaction
+          SET status_bayar = 'paid',
+              tgl_bayar = COALESCE(tgl_bayar, now()),
+              update_at = now()
+        WHERE no_trans = $1::bigint`,
+      [noTrans]
+    );
+
+    await client.query('COMMIT');
+    return { ok: true, saldo_awal: saldoAwal, saldo_akhir: saldoAkhir, jumlah: nilai };
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * HOLD saldo saat pembelian energi (alur escrow, keputusan produk 2026-12-01).
+ *
+ * Saldo TERSEDIA berkurang sebesar grand_total (ditahan / on hold), tapi
+ * belum menjadi biaya. Penyelesaian terjadi di releaseHold saat sesi
+ * charging berakhir: debit sebesar pemakaian + kembalikan sisa hold.
+ *
+ * Implementasi:
+ *   - baris ledger `hold_beli` jumlah -grand_total → saldo tersedia turun
+ *     via trigger thistorisaldo_ai;
+ *   - kolom t_saldo_user.saldo_on_hold dinaikkan sebesar grand_total;
+ *   - status transaksi 'paid' (sudah dibayar, belum settle).
+ *
+ * Idempoten per (no_trans, 'hold_beli').
+ */
+async function holdPembelian({ idUser, noTrans, jumlah }) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const { rows } = await client.query(
+      `SELECT id, status_transaksi, status_bayar, grand_total
+         FROM t_transaction WHERE no_trans = $1::bigint AND id_user = $2 FOR UPDATE`,
+      [noTrans, idUser]
+    );
+    if (rows.length === 0) {
+      await client.query('ROLLBACK');
+      return { ok: false, alasan: 'TRANSAKSI_TIDAK_DITEMUKAN' };
+    }
+    if (rows[0].status_transaksi !== 'order' || rows[0].status_bayar !== 'unpaid') {
+      await client.query('ROLLBACK');
+      return { ok: false, alasan: 'SUDAH_DIBAYAR', status: rows[0].status_transaksi };
+    }
+
+    // Tagihan dari server, bukan angka kiriman klien.
+    const tagihan = Math.round(Number(rows[0].grand_total));
+    if (jumlah != null && Math.round(Number(jumlah)) !== tagihan) {
+      console.warn(`[saldo] jumlah klien ${jumlah} != grand_total ${tagihan}; memakai grand_total`);
+    }
+    if (tagihan <= 0) {
+      // Transaksi gratis: tidak ada yang perlu ditahan.
+      await client.query(
+        `UPDATE t_transaction
+            SET status_transaksi = 'paid', status_bayar = 'paid',
+                id_carabayar = 2, tgl_bayar = now(), update_at = now()
+          WHERE no_trans = $1::bigint AND id_user = $2 AND status_transaksi = 'order'`,
+        [noTrans, idUser]
+      );
+      await client.query(
+        `UPDATE t_reservasi SET status = 'ready' WHERE transaction_id = $1::bigint`,
+        [noTrans]
+      );
+      await client.query('COMMIT');
+      return { ok: true, tagihan: 0, ditahan: 0, gratis: true };
+    }
+
+    await pastikanBarisSaldo(client, idUser);
+
+    // Idempoten: hold ganda untuk no_trans sama tidak diulang.
+    if (await sudahTercatat(client, noTrans, JENIS.HOLD_BELI)) {
+      await client.query('ROLLBACK');
+      return { ok: false, alasan: 'SUDAH_DIBAYAR' };
+    }
+
+    // Kunci baris saldo SEBELUM dibaca: dua pembayaran bersamaan tidak boleh
+    // sama-sama lolos cek saldo.
+    const s = await client.query(
+      'SELECT id, saldo FROM t_saldo_user WHERE id_user = $1 ORDER BY id DESC LIMIT 1 FOR UPDATE',
+      [idUser]
+    );
+    const saldoAwal = Number(s.rows[0].saldo);
+
+    if (saldoAwal < tagihan) {
+      await client.query('ROLLBACK');
+      return { ok: false, alasan: 'SALDO_KURANG', saldo_awal: saldoAwal, tagihan };
+    }
+
+    // Saldo tersedia turun via trigger (jumlah negatif).
+    await client.query(
+      `INSERT INTO t_histori_saldo
+         (id_user, tgl, jumlah, keterangan, jenis, no_trans, saldo_awal, saldo_akhir)
+       VALUES ($1, now(), $2, $3, $4, $5::bigint, $6, $7)`,
+      [
+        idUser,
+        -tagihan,
+        `Hold pembelian ${noTrans}`,
+        JENIS.HOLD_BELI,
+        noTrans,
+        saldoAwal,
+        saldoAwal - tagihan,
+      ]
+    );
+
+    // Uang berpindah ke "ditahan".
+    await client.query(
+      `UPDATE t_saldo_user SET saldo_on_hold = COALESCE(saldo_on_hold,0) + $1, updated_at = now()
+         WHERE id_user = $2`,
+      [tagihan, idUser]
+    );
+
+    // Status 'paid' = sudah dibayar + ditahan, BELUM settle.
+    await client.query(
+      `UPDATE t_transaction
+          SET status_transaksi = 'paid', status_bayar = 'paid',
+              id_carabayar = 2, tgl_bayar = now(), update_at = now()
+        WHERE no_trans = $1::bigint AND id_user = $2 AND status_transaksi = 'order'`,
+      [noTrans, idUser]
+    );
+    await client.query(
+      `UPDATE t_reservasi SET status = 'ready' WHERE transaction_id = $1::bigint`,
+      [noTrans]
+    );
+
+    await client.query('COMMIT');
+    return {
+      ok: true,
+      saldo_awal: saldoAwal,
+      saldo_tersedia: saldoAwal - tagihan,
+      tagihan,
+      ditahan: tagihan,
+      duplikat: false,
+    };
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Penyelesaian hold saat sesi charging berakhir (alur escrow).
+ *
+ * `dipakai` = biaya energi yang benar-benar tersalurkan (dihitung pemanggil
+ * dari rasio pemakaian × grand_total). Dalam SATU transaksi DB:
+ *   - debit `debit_beli` sebesar `dipakai` (biaya final);
+ *   - kredit `release_hold` sebesar `hold - dipakai` (sisa dikembalikan);
+ *   - `saldo_on_hold` dikurangi sebesar hold penuh.
+ * Net efek: saldo terpotong persis biaya pemakaian, sisa hold kembali
+ * tersedia. Idempoten per (no_trans, 'debit_beli') — StopTransaction
+ * ganda aman.
+ *
+ * Transaksi LEGACY (didebit di muka, tanpa hold) tidak melewati sini —
+ * pemanggil tetap memakai jalur refund lama.
+ */
+async function releaseHold({ idUser, noTrans, dipakai }) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await pastikanBarisSaldo(client, idUser);
+
+    // Nilai hold dari ledger (nominal positif dari baris hold_beli).
+    const holdRows = await client.query(
+      `SELECT jumlah FROM t_histori_saldo
+        WHERE no_trans = $1::bigint AND jenis = $2 LIMIT 1`,
+      [noTrans, JENIS.HOLD_BELI]
+    );
+    if (holdRows.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return { ok: false, alasan: 'TIDAK_ADA_HOLD' };
+    }
+    const hold = Math.abs(Number(holdRows.rows[0].jumlah));
+
+    // Idempoten: settle ganda untuk no_trans sama tidak diulang. Untuk sesi
+    // tanpa pemakaian (biaya 0) tidak ada baris debit_beli, jadi baris
+    // release_hold juga diperiksa agar hold tidak dilepas dua kali.
+    if (
+      (await sudahTercatat(client, noTrans, JENIS.DEBIT_BELI)) ||
+      (await sudahTercatat(client, noTrans, JENIS.RELEASE_HOLD))
+    ) {
+      const saldo = await getSaldo(idUser, client);
+      await client.query('COMMIT');
+      return { ok: true, saldo_akhir: saldo, duplikat: true };
+    }
+
+    const biaya = Math.min(hold, Math.max(0, Math.round(Number(dipakai) || 0)));
+    const sisa = hold - biaya;
+
+    const s = await client.query(
+      'SELECT id, saldo FROM t_saldo_user WHERE id_user = $1 ORDER BY id DESC LIMIT 1 FOR UPDATE',
+      [idUser]
+    );
+    const saldoAwal = Number(s.rows[0].saldo);
+
+    // Debit biaya (bisa nol bila tidak ada pemakaian).
+    if (biaya > 0) {
+      await client.query(
+        `INSERT INTO t_histori_saldo
+           (id_user, tgl, jumlah, keterangan, jenis, no_trans, saldo_awal, saldo_akhir)
+         VALUES ($1, now(), $2, $3, $4, $5::bigint, $6, $7)`,
+        [
+          idUser,
+          -biaya,
+          `Pemakaian charging ${noTrans}`,
+          JENIS.DEBIT_BELI,
+          noTrans,
+          saldoAwal,
+          saldoAwal - biaya,
+        ]
+      );
+    }
+
+    // Kembalikan sisa hold ke saldo tersedia.
+    if (sisa > 0) {
+      await client.query(
+        `INSERT INTO t_histori_saldo
+           (id_user, tgl, jumlah, keterangan, jenis, no_trans, saldo_awal, saldo_akhir)
+         VALUES ($1, now(), $2, $3, $4, $5::bigint, $6, $7)`,
+        [
+          idUser,
+          sisa,
+          `Pelepasan hold sisa ${noTrans}`,
+          JENIS.RELEASE_HOLD,
+          noTrans,
+          saldoAwal - biaya,
+          saldoAwal - biaya + sisa,
+        ]
+      );
+    }
+
+    // Hold habis: kembalikan kolom penanda ke nol.
+    await client.query(
+      `UPDATE t_saldo_user
+          SET saldo_on_hold = GREATEST(0, COALESCE(saldo_on_hold,0) - $1),
+              updated_at = now()
+        WHERE id_user = $2`,
+      [hold, idUser]
+    );
+
+    await client.query(
+      `UPDATE t_transaction
+          SET status_bayar = 'paid',
+              tgl_bayar = COALESCE(tgl_bayar, now()),
+              update_at = now()
+        WHERE no_trans = $1::bigint`,
+      [noTrans]
+    );
+
+    await client.query('COMMIT');
+    return {
+      ok: true,
+      saldo_awal: saldoAwal,
+      saldo_akhir: saldoAwal - biaya + sisa,
+      hold,
+      biaya,
+      sisa_dikembalikan: sisa,
+      duplikat: false,
+    };
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
 module.exports = {
   JENIS,
   getSaldo,
   terapkan,
   debitPembelian,
+  holdPembelian,
+  releaseHold,
+  debitSesiSelesai,
   kredit,
 };

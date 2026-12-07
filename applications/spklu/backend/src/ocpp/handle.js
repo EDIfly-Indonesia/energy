@@ -126,7 +126,7 @@ module.exports = {
         // Idempoten per (no_trans, 'debit_beli') -> StopTransaction ganda aman.
         // ------------------------------------------------------------------
         const row = await query(
-          `SELECT id_user, tipe_charging, grand_total,
+          `SELECT id_user, tipe_charging, grand_total, id_carabayar,
                   jml_kwh_order, jml_kwh_terpakai,
                   jml_durasi_order, durasi_terpakai, ttl_refund
              FROM t_transaction WHERE no_trans = $1`,
@@ -185,20 +185,19 @@ module.exports = {
               console.log(`[stop] QRIS no_trans=${transnumber} pemakaian penuh, tidak ada refund`);
             }
           } else {
-            // Alur Saldo (id_carabayar === 2): Gunakan releaseHold untuk mendebit biaya dan melepas hold.
-            if (biaya > 0) {
-              try {
-                const hasil = await saldoService.releaseHold({
-                  idUser: t.id_user,
-                  noTrans: transnumber,
-                  dipakai: biaya,
-                });
-                console.log(`[stop] releaseHold no_trans=${transnumber} Rp${biaya} ->`, JSON.stringify(hasil));
-              } catch (e) {
-                console.error(`[stop] releaseHold error no_trans=${transnumber}:`, e.message);
-              }
-            } else {
-              console.log(`[stop] Saldo no_trans=${transnumber} tanpa pemakaian, tidak ada debit`);
+            // Alur Saldo (id_carabayar === 2): SELALU panggil releaseHold.
+            // Dulu hanya dipanggil saat biaya>0, sehingga ketika biaya=0
+            // (power trip / connector dicabut sebelum energi tersalurkan) hold
+            // pengguna nyangkut dan saldo tidak pernah kembali.
+            try {
+              const hasil = await saldoService.releaseHold({
+                idUser: t.id_user,
+                noTrans: transnumber,
+                dipakai: biaya,
+              });
+              console.log(`[stop] releaseHold no_trans=${transnumber} Rp${biaya} ->`, JSON.stringify(hasil));
+            } catch (e) {
+              console.error(`[stop] releaseHold error no_trans=${transnumber}:`, e.message);
             }
           }
         }
