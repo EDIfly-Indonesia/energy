@@ -347,8 +347,8 @@ module.exports = {
           // cek expired pembayaran
           setTimeout(async () => {
             try {
-              let sqlexp = `update t_transaction set status_transaksi=(case when tgl_expired < now() and status_bayar='unpaid' then 'expired' else status_transaksi end)
-              where no_trans=$1;`;
+              let sqlexp = `update t_transaction set status_transaksi='expired'
+              where no_trans=$1 and tgl_expired < now() and status_bayar='unpaid';`;
               const result = await pool.query(sqlexp, [no_trans]);
               if (result.rowCount === 1) {
                 var isiberita2 = `Pembayaran transaksi ${no_trans} expired!`;

@@ -8,7 +8,7 @@ var bcrypt = require('bcryptjs');
 const doku = require("../configs/doku");
 const xendit = require("../services/xendit");
 const bmsdoku = require("../configs/bmsdoku");
-const messaging = require("../configs/firebaseConfig");
+const { verifyGoogleIdToken } = require("../configs/googleAuth");
 const crypto = require("crypto");
 const { tokenUserId } = require('../services/permission');
 const walletProvision = require('../services/wallet-provision');
@@ -34,6 +34,33 @@ module.exports = {
     let pass = req.body.password;
     let loginby = req.body.loginby;
     let apple_id = req.body.apple_id ?? '';
+    const googleIdToken = req.body.google_id_token ?? '';
+
+    // Google Sign-In: identitas diambil dari id_token yang diverifikasi ke
+    // Google, bukan dari `email` di body. Tanpa ini siapa pun bisa mengaku
+    // sebagai pengguna lain hanya dengan menulis emailnya.
+    if (loginby === 'google' || googleIdToken) {
+      try {
+        const payload = await verifyGoogleIdToken(googleIdToken);
+        if (loginby === 'google') {
+          // Jalur penuh: email sepenuhnya berasal dari token.
+          email = payload.email;
+        } else if (email && payload.email.toLowerCase() !== email.toLowerCase()) {
+          return res.send({
+            success: false,
+            message: 'Email tidak cocok dengan akun Google',
+            data: ''
+          });
+        }
+      } catch (e) {
+        console.error('[login.google]', e.message);
+        return res.send({
+          success: false,
+          message: 'Verifikasi Google gagal',
+          data: ''
+        });
+      }
+    }
 
     let sql = `SELECT u.id_user ,u.email,u.nama,u.no_hp,m.name AS mitra,m.id_mitra, nama_member AS jenis_member,u.password,j.id_jenismember,u.id_wallet
       FROM t_user_mobile u JOIN t_mitra m
@@ -49,7 +76,7 @@ module.exports = {
 
       let cekpass = await bcrypt.compare(pass ?? '', results[0].password ?? '');
 
-      if ((cekpass && loginby == "password") || loginby == "email") {
+      if ((cekpass && loginby == "password") || loginby == "email" || loginby == "google") {
         let patokan = 24 * 60 * 60 * 7;
         let row = results[0];
         let key = crypto.createHmac('sha256', process.env.PENGACAK).update(results[0].email).digest('hex');
@@ -93,34 +120,6 @@ module.exports = {
   async tesemail(req, res) {
     let kirimemail = await lib.kirimemailotp("farid0810@gmail.com", "123");
     res.send({ success: kirimemail, message: "Email valid" });
-  },
-
-  async tesfirebase(req, res) {
-    const registrationToken = 'cEkNLgZnRiS0czGAzfXu7a:APA91bFxcjZT0Fm6vqdOnhJkMCGxzs1nErhwuuUFAu7ZwaA0SAMdTwY5p6c1aANjHeh9ImC1A3cO19DF_R7kcEgZWpN3J-TArLrAKjYFbaX5vYtenyNuBHo';
-
-    const message = {
-      notification: {
-        title: "Judul",
-        body: "Isi"
-      },
-      data: {
-        score: '850',
-        time: '2:45'
-      },
-      "android": {
-        "priority": "normal"
-      },
-      token: registrationToken
-    };
-
-    messaging.send(message)
-      .then((response) => {
-        console.log('Successfully sent message:', response);
-      })
-      .catch((error) => {
-        console.log('Error sending message:', error);
-      });
-    res.send({ success: "sukses", message: "Email valid" });
   },
 
   async kirimotp(req, res) {
@@ -326,8 +325,8 @@ module.exports = {
       //cek expired pembayaran
       setTimeout(async () => {
         try {
-          let sqlexp = `update t_topup set status_topup=(case when tgl_expired < now() and status_bayar='unpaid' then 'expired' else status_topup end)
-            where no_trans=$1;`;
+          let sqlexp = `update t_topup set status_topup='expired'
+            where no_trans=$1 and tgl_expired < now() and status_bayar='unpaid';`;
           const result = await run(sqlexp, [no_trans]);
           if (result.rowCount == 1) {
             var isiberita2 = `Pembayaran topup ${no_trans} expired!`;
